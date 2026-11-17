@@ -17,6 +17,7 @@ import HardwareFields from "../components/Forms/HardwareFields"
 import SharedAttributeEditor from "../components/Forms/SharedAttributeEditor"
 import { useBrandHardware } from "../hooks/useBrandHardware"
 import { getSupabaseClient } from '../lib/supabase'
+import { titleFromUrl } from '../util/urlMetadata'
 
 // --- Error Boundary ---
 interface ErrorBoundaryProps { children: React.ReactNode; }
@@ -162,37 +163,45 @@ export const PartFormItem = ({
             return;
         }
         setIsScraping(true);
+
+        // Fallback that never needs the network: read the title out of the URL slug.
+        const applySlugTitle = () => {
+            const slugTitle = titleFromUrl(urlValue);
+            if (!titleValue && slugTitle) setValue(`parts.${index}.title`, slugTitle, { shouldValidate: true });
+            if (!partValues?.externalUrl) setValue(`parts.${index}.externalUrl`, urlValue, { shouldValidate: true });
+            return !!slugTitle;
+        };
+
         try {
-            const response = await fetch(`https://api.microlink.io?url=${encodeURIComponent(urlValue)}`);
-            const data = (await response.json()) as any;
-            if (data.status === 'success') {
-                const metadata = data.data;
-
-                // Title & Author Auto-Parse
-                if (!titleValue && metadata.title) {
-                    if (metadata.title.includes(" by ")) {
-                        const strParts = metadata.title.split(" by ");
-                        setValue(`parts.${index}.title`, strParts[0].trim(), { shouldValidate: true });
-                        if (!authorValue) {
-                            let parsedAuthor = strParts.slice(1).join(" by ").trim();
-                            if (parsedAuthor.includes(" | ")) {
-                                parsedAuthor = parsedAuthor.split(" | ")[0].trim();
-                            } else if (parsedAuthor.includes(" - ")) {
-                                parsedAuthor = parsedAuthor.split(" - ")[0].trim();
-                            }
-                            setValue(`parts.${index}.author`, parsedAuthor, { shouldValidate: true });
-                        }
-                    } else {
-                        setValue(`parts.${index}.title`, metadata.title, { shouldValidate: true });
-                    }
+            // Our own Cloudflare Pages Function (functions/api/scrape.ts). Under plain `vite` dev
+            // it doesn't exist, the JSON parse throws, and the catch falls back to the URL slug.
+            const response = await fetch(`/api/scrape?url=${encodeURIComponent(urlValue)}`);
+            const data = (await response.json()) as { success: boolean; title?: string; author?: string; image?: string; message?: string };
+            if (!data.success || !data.title) {
+                if (!applySlugTitle()) {
+                    alert(data.message || "Couldn't auto-fill from this link. Please enter the title, author and image manually.");
                 }
-
-                if (!imageSrcValue && (metadata.image?.url || metadata.logo?.url)) setValue(`parts.${index}.imageSrc`, metadata.image?.url || metadata.logo?.url, { shouldValidate: true });
-                if (!partValues?.externalUrl) setValue(`parts.${index}.externalUrl`, urlValue, { shouldValidate: true });
+                return;
             }
+
+            let title = data.title;
+            let author = data.author;
+            // Some pages title themselves "Part Name by Author"
+            if (!author && title.includes(" by ")) {
+                const [name, ...rest] = title.split(" by ");
+                title = name.trim();
+                author = rest.join(" by ").split(/ [|-] /)[0].trim();
+            }
+
+            if (!titleValue) setValue(`parts.${index}.title`, title, { shouldValidate: true });
+            if (!authorValue && author) setValue(`parts.${index}.author`, author, { shouldValidate: true });
+            if (!imageSrcValue && data.image) setValue(`parts.${index}.imageSrc`, data.image, { shouldValidate: true });
+            if (!partValues?.externalUrl) setValue(`parts.${index}.externalUrl`, urlValue, { shouldValidate: true });
         } catch (e) {
             console.error("Scraper Error:", e);
-            alert("Failed to fetch metadata. Please enter manually.");
+            if (!applySlugTitle()) {
+                alert("Failed to fetch metadata. Please enter manually.");
+            }
         } finally {
             setIsScraping(false);
         }

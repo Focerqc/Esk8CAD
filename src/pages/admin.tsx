@@ -2359,6 +2359,7 @@ export default function AdminPage() {
                                     </Col>
                                 </Row>
                             )}
+                        </div>
                     </Tab>
                 </Tabs>
 
