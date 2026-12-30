@@ -123,6 +123,7 @@ export const PartFormItem = ({
     const [activeTab, setActiveTab] = useState<'category' | 'platform' | 'method' | null>(null)
     const [showSelectionModal, setShowSelectionModal] = useState(false);
     const [isScraping, setIsScraping] = useState(false)
+    const [scrapeNote, setScrapeNote] = useState("")
     const [showAllAttributes, setShowAllAttributes] = useState(false);
     const [zoomedFields, setZoomedFields] = useState<Record<string, boolean>>({});
     const [hasUnsavedHardware, setHasUnsavedHardware] = useState(false);
@@ -163,12 +164,14 @@ export const PartFormItem = ({
             return;
         }
         setIsScraping(true);
+        setScrapeNote("");
 
         // Fallback that never needs the network: read the title out of the URL slug.
         const applySlugTitle = () => {
             const slugTitle = titleFromUrl(urlValue);
             if (!titleValue && slugTitle) setValue(`parts.${index}.title`, slugTitle, { shouldValidate: true });
             if (!partValues?.externalUrl) setValue(`parts.${index}.externalUrl`, urlValue, { shouldValidate: true });
+            if (slugTitle) setScrapeNote("Only the title could be read from this link. Please add the image and author yourself.");
             return !!slugTitle;
         };
 
@@ -176,8 +179,9 @@ export const PartFormItem = ({
             // Our own Cloudflare Pages Function (functions/api/scrape.ts). Under plain `vite` dev
             // it doesn't exist, the JSON parse throws, and the catch falls back to the URL slug.
             const response = await fetch(`/api/scrape?url=${encodeURIComponent(urlValue)}`);
-            const data = (await response.json()) as { success: boolean; title?: string; author?: string; image?: string; message?: string };
+            const data = (await response.json()) as { success: boolean; title?: string; author?: string; image?: string; message?: string; reasons?: string[] };
             if (!data.success || !data.title) {
+                console.warn("Metadata lookup failed:", data.reasons ?? data.message);
                 if (!applySlugTitle()) {
                     alert(data.message || "Couldn't auto-fill from this link. Please enter the title, author and image manually.");
                 }
@@ -195,6 +199,7 @@ export const PartFormItem = ({
 
             if (!titleValue) setValue(`parts.${index}.title`, title, { shouldValidate: true });
             if (!authorValue && author) setValue(`parts.${index}.author`, author, { shouldValidate: true });
+            if (!imageSrcValue && !data.image) setScrapeNote("No image was found for this link. Please add one yourself.");
             if (!imageSrcValue && data.image) setValue(`parts.${index}.imageSrc`, data.image, { shouldValidate: true });
             if (!partValues?.externalUrl) setValue(`parts.${index}.externalUrl`, urlValue, { shouldValidate: true });
         } catch (e) {
@@ -250,6 +255,7 @@ export const PartFormItem = ({
                             {isScraping ? <Spinner animation="border" size="sm" /> : 'Fetch Metadata'}
                         </Button>
                     </InputGroup>
+                    {scrapeNote && <div className="text-warning small mt-2" role="status">{scrapeNote}</div>}
                     <Controller
                         control={control}
                         name={`parts.${index}.url`}

@@ -7,8 +7,9 @@
  *   Printables -> their public GraphQL API (free, no key)
  *   Others     -> Firecrawl, only if FIRECRAWL_API_KEY is set in Cloudflare
  *
- * When nothing works it returns { success: false } and the form falls back to
- * reading the title out of the URL slug (src/util/urlMetadata.ts).
+ * When nothing works it returns { success: false, reasons } and the form falls
+ * back to reading the title out of the URL slug (src/util/urlMetadata.ts).
+ * `reasons` says why each source failed, e.g. ["printables: HTTP 403"].
  */
 
 interface Env {
@@ -59,22 +60,22 @@ function parseTarget(raw: string | null): URL | null {
     }
 }
 
-async function fromPrintables(target: URL): Promise<ScrapeResult | null> {
+async function fromPrintables(target: URL): Promise<ScrapeResult> {
     const id = target.pathname.match(/\/model\/(\d+)/)?.[1];
-    if (!id) return null;
+    if (!id) throw new Error('no model id in URL');
 
     const res = await fetchWithTimeout('https://api.printables.com/graphql/', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'User-Agent': 'Esk8CAD-metadata/1.0' },
         body: JSON.stringify({
             query: 'query Print($id: ID!) { print(id: $id) { name user { publicUsername } images { filePath } } }',
             variables: { id },
         }),
     });
-    if (!res.ok) return null;
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
 
     const print = ((await res.json()) as any)?.data?.print;
-    if (!print?.name) return null;
+    if (!print?.name) throw new Error('model not found');
 
     const filePath: string | undefined = print.images?.[0]?.filePath;
     return {
@@ -85,28 +86,29 @@ async function fromPrintables(target: URL): Promise<ScrapeResult | null> {
     };
 }
 
-async function fromFirecrawl(target: URL, apiKey: string): Promise<ScrapeResult | null> {
+async function fromFirecrawl(target: URL, apiKey: string): Promise<ScrapeResult> {
     // "markdown" is the cheapest format; we only read the page metadata it returns.
-    const res = await fetchWithTimeout('https://api.firecrawl.dev/v1/scrape', {
+    const res = await fetchWithTimeout('https://api.firecrawl.dev/v2/scrape', {
         method: 'POST',
         headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: target.toString(), formats: ['markdown'], onlyMainContent: true }),
+        body: JSON.stringify({ url: target.toString(), formats: ['markdown'], onlyMainContent: true, proxy: 'basic' }),
     }, 25000);
     if (!res.ok) {
         console.log(`Firecrawl failed: ${res.status} ${await res.text().catch(() => '')}`);
-        return null;
+        throw new Error(`HTTP ${res.status}`);
     }
 
     const meta = ((await res.json()) as any)?.data?.metadata;
     const first = (v: unknown) => (Array.isArray(v) ? v[0] : v) as string | undefined;
     const rawTitle = first(meta?.ogTitle) || first(meta?.title);
-    if (!rawTitle) return null;
+    if (Number(meta?.statusCode) >= 400) throw new Error(`page returned HTTP ${meta.statusCode}`);
+    if (!rawTitle || /^just a moment/i.test(rawTitle)) throw new Error('page details not readable');
 
     return {
         // "Motor Mount | 3D CAD Model Library | GrabCAD" -> "Motor Mount"
         title: rawTitle.split(/\s+[|–]\s+/)[0].trim(),
         author: first(meta?.author) || undefined,
-        image: first(meta?.ogImage) || undefined,
+        image: first(meta?.ogImage) || first(meta?.['og:image']) || undefined,
         source: 'firecrawl',
     };
 }
@@ -133,22 +135,31 @@ export const onRequestGet: PagesFunction<Env> = async ({ request, env }) => {
         await kv.put(rlKey, String(count + 1), { expirationTtl: 3600 });
     }
 
+    // Each source is tried on its own, so one failing never skips the next.
     let result: ScrapeResult | null = null;
-    try {
-        if (target.hostname.endsWith('printables.com')) {
-            result = await fromPrintables(target);
+    const reasons: string[] = [];
+    const attempt = async (name: string, run: () => Promise<ScrapeResult>) => {
+        if (result) return;
+        try {
+            result = await run();
+        } catch (err) {
+            const reason = err instanceof Error ? err.message : String(err);
+            console.error(`${name} lookup failed: ${reason}`);
+            reasons.push(`${name}: ${reason}`);
         }
-        if (!result && env.FIRECRAWL_API_KEY) {
-            result = await fromFirecrawl(target, env.FIRECRAWL_API_KEY);
-        }
-    } catch (err) {
-        console.error('Scrape error:', err);
+    };
+
+    if (/(^|\.)printables\.com$/.test(target.hostname)) {
+        await attempt('printables', () => fromPrintables(target));
     }
+    const apiKey = env.FIRECRAWL_API_KEY;
+    if (apiKey) await attempt('firecrawl', () => fromFirecrawl(target, apiKey));
+    else if (!result) reasons.push('firecrawl: no API key set');
 
     if (!result) {
-        return json({ success: false, message: 'Could not fetch metadata. Please fill details manually.' }, 422);
+        return json({ success: false, message: 'Could not fetch metadata. Please fill details manually.', reasons }, 422);
     }
 
     if (kv) await kv.put(cacheKey, JSON.stringify(result), { expirationTtl: CACHE_TTL_SECONDS });
-    return json({ success: true, ...result });
+    return json({ success: true, ...(result as ScrapeResult) });
 };
