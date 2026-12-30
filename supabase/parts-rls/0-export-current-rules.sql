@@ -2,7 +2,8 @@
 --
 -- Supabase dashboard > SQL Editor > New query > paste all of this > Run.
 -- The result is one cell. Click it, copy the whole text, and paste it back into the chat.
--- Email addresses are replaced with <email>. No part content or keys are included.
+-- No part content is included. Emails, and text that looks like a key, are replaced with <email> or <hidden>.
+-- No filter catches everything: before pasting, look through it for a password or key, and remove any you see.
 
 with
 tables as (
@@ -21,6 +22,13 @@ functions as (
     and p.prokind = 'f'
     and not exists (select 1 from pg_depend d
                     where d.classid = 'pg_proc'::regclass and d.objid = p.oid and d.deptype = 'e')
+),
+-- Only these functions have their code shown: ones a policy calls, and ones a trigger on parts runs.
+shown_functions as (
+  select d.refobjid as oid from pg_depend d
+  where d.classid = 'pg_policy'::regclass and d.refclassid = 'pg_proc'::regclass
+  union
+  select tgfoid from pg_trigger where tgrelid = 'public.parts'::regclass and not tgisinternal
 ),
 rule_text as (
   select concat_ws(' ', qual, with_check) as body from pg_policies where schemaname = 'public'
@@ -57,10 +65,13 @@ report as (
         'name', nspname || '.' || proname,
         'skips_rls', prosecdef,
         'public_can_run', has_function_privilege('anon', oid, 'EXECUTE'),
-        'definition', definition
+        'mentions_parts', definition ~* '\mparts\M',
+        'definition', case when oid in (select oid from shown_functions) then definition end
       ) order by nspname, proname) from functions),
     'triggers_on_parts', (
-      select jsonb_agg(pg_get_triggerdef(oid) order by tgname)
+      -- Name and function only: a webhook trigger can hold a key in its arguments.
+      select jsonb_agg(jsonb_build_object('name', tgname, 'runs', tgfoid::regproc::text, 'enabled', tgenabled <> 'D')
+                       order by tgname)
       from pg_trigger where tgrelid = 'public.parts'::regclass and not tgisinternal),
     'parts_defaults', (
       select jsonb_object_agg(column_name, column_default)
@@ -79,5 +90,15 @@ report as (
       ) from auth.users u)
   ) as j
 )
-select regexp_replace(jsonb_pretty(j), '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}', '<email>', 'g') as "copy this"
+select
+  regexp_replace(
+    regexp_replace(
+      regexp_replace(
+        regexp_replace(jsonb_pretty(j),
+          '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}', '<email>', 'g'),
+        -- Supabase keys and signed tokens
+        '(eyJ[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*|sb_(secret|publishable)_[A-Za-z0-9_-]+)', '<hidden>', 'g'),
+      '(bearer|basic)\s+[A-Za-z0-9._~+/=-]+', '\1 <hidden>', 'gi'),
+    -- Any other long run of letters and digits. Account ids (uuid) are too short per piece to match.
+    '(?=[A-Za-z_]*[0-9])[A-Za-z0-9_]{24,}', '<hidden>', 'g') as "copy this"
 from report;
